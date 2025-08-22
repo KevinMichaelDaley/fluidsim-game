@@ -1,0 +1,126 @@
+bool canFallThrough(Material current, Material m) {
+    int permeable=0;
+    if(m.type.Type==Solid)
+        permeable=IsPermeableBySolid;
+    else if(m.type.Type==Liquid)
+        permeable=IsPermeableByFluid;
+    else if(m.type.Type==Gas)
+        permeable=IsPermeableByGas;
+    if((m.type.Flags & IsParticulate) != 0) {
+        permeable |= IsPermeableByParticle;
+    }
+    if(current.type.Type==Vacuum) {
+        return true;
+    }
+    if((current.type.Flags & IsStatic)!=0){
+	    return false;
+    }
+    return  (((current.type.Flags & permeable)!=0)  
+    && (current.properties.density <= m.properties.density));
+}
+bool fallLikeSand(Material m, uvec2 uv) {
+        
+        Material down = getSharedData(ivec2(uv.x, uv.y-1), ivec2(gl_LocalInvocationID.xy)+ivec2(0, -1));
+        if(canFallThrough(down, m)) {
+          moveTo(m, down, true);
+            return true;
+        }
+        Material leftDown = getSharedData(ivec2(uv.x-1, uv.y-1), ivec2(gl_LocalInvocationID.xy)+ivec2(1, -1));
+        if(canFallThrough(leftDown, m)) {
+          moveTo(m, leftDown,true);
+            return true;
+        }
+        Material rightDown = getSharedData(ivec2(uv.x+1, uv.y-1), ivec2(gl_LocalInvocationID.xy)+ivec2(1, -1));
+        if(canFallThrough(rightDown, m)) {
+          moveTo(m, rightDown, true);
+            return true;
+        }
+        return false;
+}
+bool spreadLikeFluid(Material m, uvec2 uv) {
+    // Spread fluid material
+    int moved = 0;
+    Material left = getSharedData(ivec2(uv.x-1, uv.y), ivec2(gl_LocalInvocationID.xy)+ivec2(-1, 0));
+    
+
+    if(canFallThrough(left, m)) {
+        moveTo(m, left, true);
+        return true;
+    }
+    Material right = getSharedData(ivec2(uv.x+1, uv.y), ivec2(gl_LocalInvocationID.xy)+ivec2(1, 0));
+    if(canFallThrough(right, m)) {
+        moveTo(m, right, true);
+        return true;
+    }
+    return false;
+}
+bool riseLikeGas(Material m, uvec2 uv) {
+    // Rise like gas
+    int moved = 0;
+    Material up = getSharedData(ivec2(uv.x, uv.y+1), ivec2(gl_LocalInvocationID.xy)+ivec2(0, 1));
+   
+    
+
+    if(canFallThrough(up, m)) {
+        moveTo(m,up, true);
+        return true;
+    }
+     Material leftUp = getSharedData(ivec2(uv.x-1, uv.y+1), ivec2(gl_LocalInvocationID.xy)+ivec2(-1, 1));
+    if(canFallThrough(leftUp, m)) {
+        moveTo(m, leftUp, true);
+        return true;
+    }
+    Material rightUp = getSharedData(ivec2(uv.x+1, uv.y+1), ivec2(gl_LocalInvocationID.xy)+ivec2(1, 1));
+    if(canFallThrough(rightUp, m)) {
+        moveTo(m, rightUp, true);
+        return true;
+    }
+    return false;
+}
+
+void main(){
+    vec2 timeDeltaTime = iterationProperties.timeDeltaTime;
+    ivec2 iterationIndex = iterationProperties.iterationIndex;
+    ivec2 chunkSize = iterationProperties.chunkSize;
+    ivec2 borderSize = iterationProperties.borderSize;
+    vec2 gravity = iterationProperties.gravity;
+    vec2 deltaXY = iterationProperties.deltaX;
+    uvec2 uv=gl_GlobalInvocationID.xy;
+ #if DEBUG_COLOR
+    writeDebugColor(uv, 0xFF00FF);
+ #endif
+    Material currentMaterial = getCurrent(uv);
+    commitSharedData(currentMaterial, ivec2(gl_LocalInvocationID.xy));
+    bool ret=(currentMaterial.invalid!=0) ;
+    int checkerboardBigIndex=int(gl_WorkGroupID.x+gl_WorkGroupID.y)%2;
+    int checkerboardParityBig=(iterationIndex.x%2);
+    
+    int checkerboardParity=((iterationIndex.x/2)%2);
+    if(checkerboardParityBig==0) {
+        checkerboardParity=(checkerboardParity==0) ? 1 : 0;
+    }
+    int checkerboardIndex = int (uv.x + uv.y) % 2;
+    //ret = ret ||(iterationIndex.x < 0) ;
+    ret = ret || (checkerboardBigIndex != checkerboardParityBig) ;
+    
+    //ret = ret||(currentMaterial.updateState.lastUpdateTime >= timeDeltaTime.x);
+    ret=ret||(checkerboardParity != checkerboardIndex) ;
+    ret=ret||(currentMaterial.type.Type==Vacuum) ;
+    ret=ret||(currentMaterial.invalid!=0);
+    ret=ret||((currentMaterial.type.Flags& IsStatic)!=0);
+    ret = ret || isFluid(currentMaterial.type);
+    if(ret) {
+        #if DEBUG_COLOR
+        writeDebugColor(uv, currentMaterial.type.Type*255<<8);
+        #endif
+        return;
+    }
+
+    bool b=fallLikeSand(currentMaterial, uv);
+    if(!b && currentMaterial.type.Type!=Solid){
+        bool b2=spreadLikeFluid(currentMaterial, uv);
+        if(!b2 && currentMaterial.type.Type==Gas) {
+            riseLikeGas(currentMaterial, uv);
+        }
+    }
+}

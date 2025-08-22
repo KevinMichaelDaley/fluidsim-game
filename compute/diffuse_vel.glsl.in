@@ -1,0 +1,83 @@
+
+void main() {
+    vec2 timeDeltaTime = iterationProperties.timeDeltaTime;
+    ivec2 iterationIndex = iterationProperties.iterationIndex;
+    ivec2 chunkSize = iterationProperties.chunkSize;
+    ivec2 borderSize = iterationProperties.borderSize;
+    vec2 gravity = iterationProperties.gravity;
+    vec2 deltaXY = iterationProperties.deltaX;
+    uvec2 uv=gl_GlobalInvocationID.xy;
+    Material mat=getCurrent(uv);
+    commitSharedData(mat,ivec2(gl_LocalInvocationID.xy));\
+    if(!isFluid(mat.type) || mat.invalid != 0){
+        // If the material is not fluid, skip the diffusion
+        return;
+    }
+    int attr_P= ATTR_PRESSURE_TMP;
+    int attr_v= ATTR_VEL_TMP;
+    vec2 initial_offset= vec2(0.0, 0.0);
+    if(iterationProperties.iterationIndex.x == 0){
+            attr_P = ATTR_PRESSURE;
+            attr_v = ATTR_VEL;
+
+            int offset1=int(uv.x+uv.y)%61;
+            int offset2=int(uv.x-uv.y*offset1)%37;
+            initial_offset = vec2(float(offset1)/61.0, float(offset2)/37.0) * 0.01; // Initial offset for the velocity
+    }
+    Material down = getSharedData(ivec2(uv) + ivec2(0, -1), ivec2(gl_LocalInvocationID.xy) + ivec2(0, -1));
+    Material up = getSharedData(ivec2(uv) + ivec2(0, 1), ivec2(gl_LocalInvocationID.xy) + ivec2(0, 1));
+    Material left = getSharedData(ivec2(uv) + ivec2(-1, 0), ivec2(gl_LocalInvocationID.xy) + ivec2(-1, 0));
+    Material right = getSharedData(ivec2(uv) + ivec2(1, 0), ivec2(gl_LocalInvocationID.xy) + ivec2(1, 0));
+    // Perform the diffusion operation
+    vec2 velocity = vec2(mat.properties.attributes[attr_v],mat.properties.attributes[attr_v+1])*float(isFluid(right.type))+initial_offset;
+    vec2 velocityOld = vec2(mat.properties.attributes[ATTR_VEL],mat.properties.attributes[ATTR_VEL+1])*float(isFluid(right.type));
+    vec2 downVelocity = vec2(down.properties.attributes[attr_v],down.properties.attributes[attr_v+1])*float(isFluid(right.type));
+    if(down.invalid != 0){
+        downVelocity = vec2(0.0, 0.0); // If the down material is invalid, set its velocity to zero
+    }
+    vec2 upVelocity = vec2(up.properties.attributes[attr_v],up.properties.attributes[attr_v+1])*float(isFluid(right.type));
+    if(up.invalid != 0){
+        upVelocity = vec2(0.0, 0.0); // If the up material is invalid, set its velocity to zero
+    }
+    vec2 leftVelocity = vec2(left.properties.attributes[attr_v],left.properties.attributes[attr_v+1])*float(isFluid(right.type));
+    if(left.invalid != 0){
+        leftVelocity = vec2(0.0, 0.0); // If the left material is invalid, set its velocity to zero
+    }
+    vec2 rightVelocity = vec2(right.properties.attributes[attr_v],right.properties.attributes[attr_v+1])*float(isFluid(right.type));
+    if(right.invalid != 0){
+        rightVelocity = vec2(0.0, 0.0); // If the right material is invalid, set its velocity to zero
+    }
+    float msum = float(isFluid(right.type))+float(isFluid(left.type)) +float(isFluid(up.type))+float(isFluid(down.type));
+    if(msum == 0.0){    
+        // If all viscosities are zero or "negative" (i.e. we are surrounded by solid), we cannot diffuse, so we skip the operation
+        return;
+    }
+
+    float nu=mat.properties.attributes[ATTR_VISCOSITY]; // Get the viscosity from the material properties
+    float deltaX = deltaXY.x;
+    float deltaY = deltaXY.y;
+    float deltaTime= timeDeltaTime.y;
+    float Axx=
+        velocity.x-deltaTime*nu*(rightVelocity.x + leftVelocity.x-2*velocity.x) / (deltaX*deltaX) -
+        deltaTime*nu*(upVelocity.x + downVelocity.x-2*velocity.x) / (deltaY*deltaY); // Calculate the Laplacian of the velocity field
+    float Ayy=velocity.y-deltaTime*nu*(rightVelocity.y + leftVelocity.y-2*velocity.y) / (deltaX*deltaX) -
+        deltaTime*nu*(upVelocity.y + downVelocity.y-2*velocity.y) / (deltaY*deltaY); // Calculate the Laplacian of the velocity field
+    vec2 Ax=vec2(Axx,Ayy); // Combine the Laplacian components into a vector
+    vec2 b=velocityOld;
+    vec2 Aii=vec2(
+        1+2.0*deltaTime*nu/deltaX/deltaX+2.0*deltaTime*nu/deltaY/deltaY,
+         1+2.0*deltaTime*nu/deltaY/deltaY+2.0*deltaTime*nu/deltaX/deltaX
+    ); // Calculate the diagonal elements of the matrix A
+    float omega=0.9; // Over-relaxation factor for the SOR method
+    vec2 newVelocity = (1.0-omega)* velocity.xy + omega/Aii*(b-Ax); // Update the velocity using the diffusion equation
+    //we are using successive over-relaxation (SOR) with the implicit equation
+    //(I-dt^2 \nabla^2) v^{k+t} = v^k (Stam  1999)
+    mat.properties.attributes[ATTR_VEL_TMP] = newVelocity.x; // Update the velocity in the material properties
+    mat.properties.attributes[ATTR_VEL_TMP+1] = newVelocity.y; // Update the velocity in the material properties
+    writeBlock(mat,uv);  // Write the updated material back to the image
+    #if DEBUG_COLOR
+        imageStore(OUTPUT_COLORS, ivec2(uv), vec4(length(newVelocity)*0.25, 0.0, 0.0, 1.0)); // Store the new velocity in the output image
+    #endif
+}
+
+

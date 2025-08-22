@@ -1,0 +1,46 @@
+void main(){
+    vec2 timeDeltaTime = iterationProperties.timeDeltaTime;
+    ivec2 iterationIndex = iterationProperties.iterationIndex;
+    ivec2 chunkSize = iterationProperties.chunkSize;
+    ivec2 borderSize = iterationProperties.borderSize;
+    vec2 gravity = iterationProperties.gravity;
+    vec2 deltaXY = iterationProperties.deltaX;
+    uvec2 uv=gl_GlobalInvocationID.xy;
+    Material currentMaterial = getCurrent(uv);
+    commitSharedData(currentMaterial, ivec2(gl_LocalInvocationID.xy));
+    writeDebugColor(uv, 0xFF00FF);
+    if(iterationIndex.x % iterationIndex.y == 0) {
+        writeDebugColor(uv, 0x0000FF);
+    }
+    int checkerboardBigIndex=int(gl_WorkGroupID.x+gl_WorkGroupID.y)%2;
+    int checkerboardParityBig=(iterationIndex.x%2);
+    
+    int checkerboardParity=checkerboardBigIndex^((iterationIndex.x%4)/2);
+    int checkerboardIndex = int (uv.x + uv.y) % 2;
+  
+  /*
+    if(currentMaterial.invalid!=0) {
+        return;
+    }
+    
+    if(checkerboardBigIndex != checkerboardParityBig) {
+        return;
+    }
+    
+    if(currentMaterial.updateState.lastUpdateTime >= timeDeltaTime.x) {
+       //if we have already been updated, leave.
+       return;
+    }
+    if(checkerboardParity != checkerboardIndex) {
+        return;
+    }*/
+    if(currentMaterial.invalid!=0) {
+        return;
+    }
+    ivec2 disp = ivec2(0,0);
+    Material otherMaterial = getSharedData(ivec2(uv)-disp,ivec2(gl_LocalInvocationID.xy)-disp);
+    if(otherMaterial.invalid!=0) {
+        return;
+    }
+    writeDebugColor(uv,uint(otherMaterial.type.RGB));
+}

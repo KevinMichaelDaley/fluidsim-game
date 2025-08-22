@@ -1,0 +1,5 @@
+void main(){
+    uvec2 uv = gl_GlobalInvocationID.xy;
+    Material mat = getCurrent(uv);
+    writeMaterialColor(mat, uv);
+}

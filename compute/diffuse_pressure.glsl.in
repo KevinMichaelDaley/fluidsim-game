@@ -1,0 +1,69 @@
+
+void main() {
+    vec2 timeDeltaTime = iterationProperties.timeDeltaTime;
+    ivec2 iterationIndex = iterationProperties.iterationIndex;
+    ivec2 chunkSize = iterationProperties.chunkSize;
+    ivec2 borderSize = iterationProperties.borderSize;
+    vec2 gravity = iterationProperties.gravity;
+    vec2 deltaXY = iterationProperties.deltaX;
+    uvec2 uv0=gl_GlobalInvocationID.xy;
+    Material mat=getCurrent(uv0);
+
+    commitSharedData(mat,ivec2(gl_LocalInvocationID.xy));
+    if(!isFluid(mat.type) || mat.invalid != 0){
+        // If the material is not fluid, skip the diffusion
+        return;
+    }
+    Material down = getSharedData(ivec2(uv0) + ivec2(0, -1), ivec2(gl_LocalInvocationID.xy) + ivec2(0, -1));
+    Material up = getSharedData(ivec2(uv0) + ivec2(0, 1), ivec2(gl_LocalInvocationID.xy) + ivec2(0, 1));
+    Material left = getSharedData(ivec2(uv0) + ivec2(-1, 0), ivec2(gl_LocalInvocationID.xy) + ivec2(-1, 0));
+    Material right = getSharedData(ivec2(uv0) + ivec2(1, 0), ivec2(gl_LocalInvocationID.xy) + ivec2(1, 0));
+
+    if(mat.invalid == 0){
+        // Perform the diffusion operation
+        int attr_P= ATTR_PRESSURE_TMP;
+        int attr_v= ATTR_VEL_TMP;
+        if(iterationProperties.iterationIndex.x == 0){
+            attr_P = ATTR_PRESSURE;
+        }
+        float pressure = mat.properties.attributes[attr_P];
+        float downPressure = down.properties.attributes[attr_P];
+        float upPressure = up.properties.attributes[attr_P];
+        float leftPressure = left.properties.attributes[attr_P];
+        float rightPressure = right.properties.attributes[attr_P];
+        vec2 velocityLeft = vec2(left.properties.attributes[attr_v],left.properties.attributes[attr_v+1]);
+        vec2 velocityRight = vec2(right.properties.attributes[attr_v],right.properties.attributes[attr_v+1]);
+        vec2 velocityUp = vec2(up.properties.attributes[attr_v],up.properties.attributes[attr_v+1]);
+        vec2 velocityDown = vec2(down.properties.attributes[attr_v],down.properties.attributes[attr_v+1]);
+        float msum = 
+                      float(isFluid(down.type)) + 
+                      float(isFluid(up.type)) + 
+                      float(isFluid(left.type)) + 
+                      float(isFluid(right.type));
+        if(msum == 0.0){
+            // If all diffusion coefficients are zero or "negative" (i.e. we are surrounded by solid), we cannot diffuse, so we skip the operation
+            return;
+        }
+        // Calculate the new pressure based on the surrounding pressures and the divergence of the velocity field
+        float deltaX = deltaXY.x;
+        float deltaY = deltaXY.y;
+        float deltaTime = timeDeltaTime.y;
+
+        float dudx=(velocityRight.x-velocityLeft.x)*0.5/deltaX;
+        float dvdy=(velocityUp.y-velocityDown.y)*0.5/deltaY;
+        float dudy=(velocityUp.x-velocityDown.x)*0.5/deltaY;
+        float dvdx=(velocityRight.y-velocityLeft.y)*0.5/deltaX;
+        
+        float b=-mat.properties.density*(dudx*dudx+2*dvdx*dudy+dvdy*dvdy);
+        float Ax=(rightPressure+leftPressure-2.0*pressure)/deltaX/deltaX + (upPressure-downPressure-2.0*pressure)/deltaY/deltaY;
+        float aii=-2.0/deltaX/deltaX- 2.0/deltaY/deltaY;
+        float omega=0.9; // Relaxation factor for the SOR method
+        float newPressure = (1.0-omega)*pressure + omega/aii*(b-Ax); // Update the pressure using the diffusion equation
+        mat.properties.attributes[ATTR_PRESSURE_TMP] = newPressure; // Update the pressure in the material properties
+        writeBlock(mat,mat.uv);  // Write the updated material back to the image
+        #if DEBUG_COLOR
+            imageStore(OUTPUT_COLORS, ivec2(uv0), vec4(mat.properties.attributes[ATTR_VEL_TMP]+0.5,mat.properties.attributes[ATTR_VEL_TMP+1]+0.5, newPressure, 1.0)); // Store the new velocity in the output image
+        #endif
+    }
+}
+

@@ -1,0 +1,46 @@
+
+void main(){
+    vec2 timeDeltaTime = iterationProperties.timeDeltaTime;
+    ivec2 iterationIndex = iterationProperties.iterationIndex;
+    ivec2 chunkSize = iterationProperties.chunkSize;
+    ivec2 borderSize = iterationProperties.borderSize;
+    vec2 gravity = iterationProperties.gravity;
+    vec2 deltaXY = iterationProperties.deltaX;
+    uvec2 uv = gl_GlobalInvocationID.xy;
+    #if DEBUG_COLOR
+        imageStore(OUTPUT_COLORS, ivec2(uv), vec4(1.0, 0.0, 1.0, 1.0)); 
+    #endif  
+    Material mat = getCurrent(uv);
+    if(!isFluid(mat.type)){
+        #if DEBUG_COLOR
+            imageStore(OUTPUT_COLORS, ivec2(uv), vec4(0.5*mat.properties.density+1.0,0.0,0.5, 1.0)); 
+        #endif
+        // If the material is not fluid, skip the advection
+        return;
+    }
+        // Perform the advection operation
+        float deltaTime = timeDeltaTime.y;
+        float deltaX = deltaXY.x;
+        float deltaY = deltaXY.y;
+        // Calculate the advected UV coordinates based on the velocity and advection coefficient
+        ivec2 advectedUV = ivec2(vec2(mat.uv)- vec2(mat.properties.attributes[ATTR_VEL],mat.properties.attributes[ATTR_VEL+1])/ deltaX * deltaTime);
+            
+            Material other_mat= getCurrent(advectedUV);
+            if(isAdvectable(other_mat.type)){
+             
+            if(other_mat.invalid == 0){
+                // Write the advected material back to the image
+                    other_mat.properties.attributes[ATTR_VEL_TMP] = other_mat.properties.attributes[ATTR_VEL];
+                    other_mat.properties.attributes[ATTR_VEL_TMP+1] = other_mat.properties.attributes[ATTR_VEL+1];
+                    other_mat.properties.attributes[ATTR_PRESSURE_TMP] = other_mat.properties.attributes[ATTR_PRESSURE];
+                    writeBlock(other_mat,uv);
+            }
+
+                #if DEBUG_COLOR
+                        vec2 disp = vec2(uv - advectedUV); // Calculate the displacement
+                        imageStore(OUTPUT_COLORS, ivec2(uv), vec4(length(disp)*10.0, 0.1, 0.0, 1.0)); // Store the new velocity in the output image
+                #endif
+                return;
+            }
+}
+

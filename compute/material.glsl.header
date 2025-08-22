@@ -1,0 +1,302 @@
+#[compute]
+#version 450
+#define USE_SHARED_MEM 1 // Set to 1 to use shared memory, 0 to disable
+#define LOCAL_SIZE 24 // Define the local work group size   
+#define DEBUG_COLOR 1 // Set to 1 to enable debug color output, 0 to disable
+#define DEBUG_COLOR_FINAL 1 // Set to 1 to enable final debug color output, 0 to disable
+#define    Vacuum  0 // Vacuum phase, no material
+#define    Solid   1 // Solid phase, rigid material
+#define    Liquid  2 // Liquid phase, fluid material
+#define    Gas     3 // Gas phase, gaseous material
+#define IsParticulate 4 // Particulate material, can propagate
+#define IsPermeableByFluid 8 // Permeable by fluid
+#define IsPermeableByGas 16 // Permeable by gas
+#define IsPermeableBySolid 32 // Permeable by solid
+#define IsPermeableByParticle 64 // Permeable by particle
+#define IsStatic 128 // Static material, no propagation
+#define ATTR_VEL_TMP 3
+#define ATTR_VEL 0 // Velocity attribute index
+#define ATTR_PRESSURE 2 // Pressure attribute index
+#define ATTR_PRESSURE_TMP 2 // Pressure attribute index
+#define ATTR_VISCOSITY 5 // Viscosity attribute index
+layout(set=0, binding = 0, rgba32i) uniform restrict iimage2D  MATID_TYPE_FLAGS_RGB;
+layout(set=0, binding = 1, rgba32i) uniform restrict iimage2D  MATID_IDS;
+layout(set=0, binding = 2, rgba16f) uniform restrict image2D ATTR1; // density, temp
+layout(set=0, binding = 3, rgba32f) uniform restrict image2D  ATTR2; // ...
+layout(set=0, binding = 4, rgba16f) uniform restrict image2D ATTR3; //etc.
+layout(set=0, binding = 5, rgba16f) uniform restrict image2D ATTR4;
+layout(set=0, binding = 6, rgba32f) uniform restrict image2D COUNTERS; // lastUpdateTime, lifeTime, c1, c2 
+
+layout(set=0, binding = 7, rgba32f) uniform restrict writeonly image2D OUTPUT_COLORS; // Output colors for debugging
+
+// Push constants to control the state
+layout(push_constant, std430) restrict uniform iterationConstants {
+    ivec2 chunkSize; // The size of the chunk in pixels
+    ivec2 borderSize;
+    vec2 timeDeltaTime;
+    ivec2 iterationIndex; // The current iteration index for the checkerboard pattern
+    vec2 gravity;
+    vec2 deltaX; // The number of pixels per meter for the simulation
+} iterationProperties;
+// Define the material types
+struct MaterialType{
+    int ID;
+    int Type;
+    int Flags;
+    int RGB;
+    int livingOrganismID; 
+    int rigidBodyID;
+    int particleID;
+    int entityID;
+};
+
+struct MaterialUpdateState{
+    float lastUpdateTime;
+    float lifeTime;
+    float c1;
+    float c2;
+};
+struct MaterialProperties{
+    float density; // Density of the material
+    float temp; // Temperature of the material
+    float attributes[2+3*4]; // Additional attributes for the material
+};
+
+struct Material{
+    MaterialType type;
+    MaterialProperties properties;
+    MaterialUpdateState updateState;
+    uvec2 uv;
+    int invalid;
+};
+MaterialProperties unpackProps(uvec2 uv) {
+    MaterialProperties props;
+    vec4 attr1=imageLoad(ATTR1, ivec2(uv));
+    // Unpack the properties from the images 
+    props.density = attr1.x;
+    props.temp = attr1.y;
+    props.attributes[0] = attr1.z;
+    props.attributes[1] = attr1.w;
+    vec4 attr2 = imageLoad(ATTR2, ivec2(uv));
+    props.attributes[2] = attr2.x;
+    props.attributes[3] = attr2.y;
+    props.attributes[4] = attr2.z;
+    props.attributes[5] = attr2.w;
+    vec4 attr3 = imageLoad(ATTR3, ivec2(uv));
+    props.attributes[6] = attr3.x;
+    props.attributes[7] = attr3.y;
+    props.attributes[8] = attr3.z;
+    props.attributes[9] = attr3.w;
+    vec4 attr4 = imageLoad(ATTR4, ivec2(uv));
+    props.attributes[10] = attr4.x;
+    props.attributes[11] = attr4.y;
+    props.attributes[12] = attr4.z;
+    props.attributes[13] = attr4.w;
+    return props;
+}
+void  writeProperties(MaterialProperties props, uvec2 uv) {
+    imageStore(ATTR1, ivec2(uv), vec4(props.density, props.temp, props.attributes[0], props.attributes[1]));
+    imageStore(ATTR2, ivec2(uv), vec4(props.attributes[2], props.attributes[3], props.attributes[4], props.attributes[5]));
+    imageStore(ATTR3, ivec2(uv), vec4(props.attributes[6], props.attributes[7], props.attributes[8], props.attributes[9]));
+    imageStore(ATTR4, ivec2(uv), vec4(props.attributes[10], props.attributes[11], props.attributes[12], props.attributes[13]));
+    // Write the properties to the image    
+}
+MaterialType readPixelMeta(uvec2 uv) {
+    // Read the material type from the image
+    ivec4 TypeFlagsRGB = imageLoad(MATID_TYPE_FLAGS_RGB, ivec2(uv));
+    MaterialType type;
+    type.ID = int(TypeFlagsRGB.x);
+    type.Type = int(TypeFlagsRGB.y);
+    type.Flags = int(TypeFlagsRGB.z);
+    type.RGB = int(TypeFlagsRGB.w);
+    // Read the material ID from the image
+    ivec4 IDs = imageLoad(MATID_IDS, ivec2(uv));
+    type.livingOrganismID = IDs.x;
+    type.rigidBodyID = IDs.y;
+    type.particleID = IDs.z;
+    type.entityID = IDs.w;
+    return type;
+}
+MaterialUpdateState readPixelUpdateState(uvec2 uv) {
+    // Read the update state from the image
+    vec4 c = imageLoad(COUNTERS, ivec2(uv));
+    MaterialUpdateState updateState;
+    updateState.lastUpdateTime = c.x;
+    updateState.lifeTime = c.y;
+    updateState.c1 = c.z; // Initialize c1 to zero
+    updateState.c2 = c.w; // Initialize c2 to zero
+    return updateState;
+}
+
+void writePixelMeta(MaterialType type, MaterialUpdateState updateState, uvec2 uv) {
+    // Write the material type to the image
+    imageStore(MATID_TYPE_FLAGS_RGB, ivec2(uv), ivec4(type.ID, type.Type, type.Flags, type.RGB));
+    // Write the material ID to the image
+    imageStore(MATID_IDS, ivec2(uv), ivec4(type.livingOrganismID, type.rigidBodyID, type.particleID, type.entityID));
+    imageStore(COUNTERS, ivec2(uv), vec4(updateState.lastUpdateTime, updateState.lifeTime, updateState.c1, updateState.c2)); // Initialize counters to zero
+}
+void writeBlock(Material mat, uvec2 uv){
+    writeProperties(mat.properties, uv); // Write the properties to the image
+    writePixelMeta(mat.type, mat.updateState, uv); // Write the material type and update state to the image
+}
+Material readBlock(uvec2 uv){
+    MaterialProperties props = unpackProps(uv);
+    MaterialType type = readPixelMeta(uv);
+    MaterialUpdateState updateState = readPixelUpdateState(uv);
+    Material mat;
+    mat.type = type; // Set the material type
+    mat.properties = props; // Set the material properties
+    mat.updateState = updateState; // Set the material update state
+    mat.uv = uv; // Set the UV coordinates
+    mat.invalid = 0; // Initialize invalid flag to 0 (valid)
+    return mat; // Return the material
+}
+
+// The size of the work group in the x and y dimensions
+layout(local_size_x = LOCAL_SIZE, local_size_y = LOCAL_SIZE, local_size_z=1) in;
+
+Material getCurrent(uvec2 invocationID) {
+    // blockIndex uniquely identifies this invocation across all work groups
+    int chunkSizeX = iterationProperties.chunkSize.x;
+    int chunkSizeY = iterationProperties.chunkSize.y;
+    if(invocationID.x < 0 || invocationID.x >= chunkSizeX || invocationID.y < 0 || invocationID.y >= chunkSizeY) {
+        Material outOfBoundsMaterial;
+        outOfBoundsMaterial.invalid=   1; // Mark as invalid
+        return outOfBoundsMaterial; // Return an invalid material if out of bounds
+    }
+    else{
+        Material currentMaterial;
+        currentMaterial = readBlock(invocationID); // Read the pixel data from the chunk
+        currentMaterial.uv = invocationID; // Set the UV coordinates to the current invocation ID
+        currentMaterial.invalid = 0; // Mark as valid
+        return currentMaterial;
+    }
+}
+void setCurrent(Material mat) {
+    mat.updateState.lastUpdateTime = iterationProperties.timeDeltaTime.x; // Set the last update time to the current time
+    mat.updateState.lifeTime += iterationProperties.timeDeltaTime.y; // Increment the lifetime by the delta time
+    writeBlock(mat, mat.uv);
+}
+void moveTo(Material mat, Material other_mat, bool do_swap){
+    if(do_swap){
+         // Get the material at the new position
+        if(other_mat.invalid == 1) {
+            //if we are out of bounds, we don't swap
+            return;
+        }
+        writeBlock(mat, other_mat.uv);
+    }
+    writeBlock(other_mat, mat.uv); // Set the current material to the new position
+}
+
+Material getNeighbor(ivec2 uv, int dx, int dy) {
+    ivec2 newUV = uv + ivec2(dx, dy);
+    if(newUV.x < 0 || newUV.x >= int(iterationProperties.chunkSize.x) || 
+       newUV.y < 0 || newUV.y >= int(iterationProperties.chunkSize.y)) {
+        Material outOfBoundsMaterial;
+        outOfBoundsMaterial.invalid = 1; // Mark as invalid
+        return outOfBoundsMaterial; // Return an invalid material if out of bounds
+    }
+    return readBlock(uvec2(newUV)); // Get the material at the new position
+}
+bool isValid(Material mat) {
+    return mat.invalid == 0; // Check if the material is valid
+}
+bool isFluid(MaterialType type) {
+    return type.Type == uint(Liquid) || type.Type == uint(Gas);
+    //return true; //debug
+}
+bool isAdvectable(MaterialType type) {
+    return ((type.Flags & IsParticulate) != 0 )|| isFluid(type);
+}
+#ifdef USE_SHARED_MEM   
+shared Material sharedData[ LOCAL_SIZE * LOCAL_SIZE];
+#endif
+Material unpackSharedMaterialProperties(uvec2 index){
+    #ifndef USE_SHARED_MEM
+    return getCurrent(index); // If shared memory is not used, return the current material
+    #else
+    Material mat= sharedData[ (index.x*LOCAL_SIZE+index.y)]; // Get the material from shared memory
+    // Unpack the properties from shared memory
+    mat.invalid=0;
+    return mat; // Return the unpacked properties
+    #endif
+}
+void packSharedMaterialProperties(Material mat, ivec2 index) {
+    #ifndef USE_SHARED_MEM
+    return; // If shared memory is not used, do nothing
+    #else
+    // Pack the properties into shared memory
+    MaterialUpdateState updateState = mat.updateState; // Get the update state from the material
+    MaterialProperties props = mat.properties; // Get the properties from the material
+    sharedData[ (index.x*LOCAL_SIZE+index.y)]=mat;
+    memoryBarrierShared(); // Ensure memory operations are complete after writing to shared memory
+    barrier();
+    #endif
+}
+void commitSharedData(Material mat, ivec2 localID) {
+    packSharedMaterialProperties(mat, localID); // Store the properties in shared memory
+}
+Material getSharedData(ivec2 uv, ivec2 localID) {
+    #ifndef USE_SHARED_MEM
+      return getCurrent(uvec2(uv));
+    #else
+    if(localID.x<0 || localID.x>= LOCAL_SIZE || localID.y<0 || localID.y>=LOCAL_SIZE) {
+        Material mat;
+        mat= getCurrent(uvec2(uv)); // Get the current material at the global invocation ID
+        return mat; // Return from global memory if out of bounds
+    }
+    Material mat= unpackSharedMaterialProperties(localID); // Return the properties from shared memory
+    mat.uv = uvec2(uv); // Set the UV coordinates to the current invocation ID
+    mat.invalid = 0; // Mark as valid
+    return mat; // Return the material
+    #endif
+}
+vec4 uintToColor(uint color) {
+    float r = float((color >> 16) & 0xFF) / 255.0;
+    float g = float((color >> 8) & 0xFF) / 255.0;
+    float b = float(color & 0xFF) / 255.0;
+    return vec4(r, g, b, 1.0);
+}
+void writeDebugColor(uvec2 uv, uint color) {
+    if(DEBUG_COLOR == 1) {
+        imageStore(OUTPUT_COLORS, ivec2(uv), uintToColor(color)); // Write the color to the output image
+    }
+}
+void writeColor(uvec2 uv, uint color){
+    imageStore(OUTPUT_COLORS, ivec2(uv), uintToColor(color)); // Write the color to the output image
+}
+void writeMaterialColor(Material mat, uvec2 uv) {
+    writeColor(uv, mat.type.RGB); // Write the material color to the output image
+}   
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//end

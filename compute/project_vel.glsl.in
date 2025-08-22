@@ -1,0 +1,58 @@
+
+void main(){
+    vec2 timeDeltaTime = iterationProperties.timeDeltaTime;
+    ivec2 iterationIndex = iterationProperties.iterationIndex;
+    ivec2 chunkSize = iterationProperties.chunkSize;
+    ivec2 borderSize = iterationProperties.borderSize;
+    vec2 gravity = iterationProperties.gravity;
+    vec2 deltaXY = iterationProperties.deltaX;
+    uvec2 uv = gl_GlobalInvocationID.xy;
+    uvec2 lid= gl_LocalInvocationID.xy;
+    // Get the current material at the global invocation ID 
+    Material mat = getCurrent(uv);
+    commitSharedData(mat, ivec2(lid));
+    if(!isFluid(mat.type) || mat.invalid != 0){
+        #if DEBUG_COLOR
+            imageStore(OUTPUT_COLORS, ivec2(uv), vec4(0.0, 1.0, 1.0, 1.0)); // Debug color for non-fluid or invalid materials
+        #endif
+        // If the material is not fluid, skip the diffusion
+        return;
+    }
+    float deltaTime = timeDeltaTime.y;
+    Material upM = getSharedData(ivec2(uv) + ivec2(0, 1), ivec2(lid) + ivec2(0, 1));
+    Material leftM = getSharedData(ivec2(uv) + ivec2(-1, 0), ivec2(lid) + ivec2(-1, 0));
+    Material rightM = getSharedData(ivec2(uv) + ivec2(1, 0), ivec2(lid) + ivec2(1, 0));
+    Material downM = getSharedData(ivec2(uv) + ivec2(0, -1), ivec2(lid) + ivec2(0, -1));
+    int upSolid=int((upM.invalid==0) && (upM.type.Type==Solid));
+    int downSolid=int((downM.invalid==0) && (downM.type.Type==Solid));
+    int leftSolid=int((leftM.invalid==0) && (leftM.type.Type==Solid));
+    int rightSolid=int((rightM.invalid==0) && (rightM.type.Type==Solid));
+
+         vec2 pressureGradient = deltaTime/mat.properties.density*vec2(
+            (rightM.properties.attributes[ATTR_PRESSURE_TMP] - leftM.properties.attributes[ATTR_PRESSURE_TMP]) * 0.5 / deltaXY.x,
+            (upM.properties.attributes[ATTR_PRESSURE_TMP] - downM.properties.attributes[ATTR_PRESSURE_TMP]) * 0.5 / deltaXY.y
+        );
+        vec2 velocity= vec2(mat.properties.attributes[ATTR_VEL_TMP],mat.properties.attributes[ATTR_VEL_TMP+1]) - pressureGradient + (gravity)*deltaTime;
+        vec2 normal= vec2(rightSolid-leftSolid, upSolid - downSolid);
+        float normalLength=length(normal);
+        if(normalLength < 1.0e-1) {
+            normal = vec2(0.0, 0.0); // Avoid division by zero
+        } else {
+            normal = normal / normalLength; // Normalize the normal vector
+        }
+        velocity=velocity-2.0*dot(velocity,normal)*normal; // Reflect the velocity based on the boundary conditions
+
+        float dudx=(rightM.properties.attributes[ATTR_VEL]-leftM.properties.attributes[ATTR_VEL])*0.5/deltaXY.x;
+        float dvdy=(upM.properties.attributes[ATTR_VEL+1]-downM.properties.attributes[ATTR_VEL+1])*0.5/deltaXY.y;
+        float div=(dudx+dvdy);
+        mat.properties.attributes[ATTR_VEL]=velocity.x; // Update the velocity in the material properties
+        mat.properties.attributes[ATTR_VEL+1]=velocity.y; // Update the velocity in the material properties
+        mat.properties.attributes[ATTR_PRESSURE]= mat.properties.attributes[ATTR_PRESSURE_TMP]; // Update the pressure in the material properties
+        #if DEBUG_COLOR_FINAL
+            imageStore(OUTPUT_COLORS, ivec2(uv), vec4(length(velocity)*0.005,mat.properties.attributes[ATTR_PRESSURE]*0.00001,div, 1.0)); // Store the new velocity in the output image
+        #endif
+        
+        writeBlock(mat,uv); // Write the updated material back to the image
+        
+}   
+        
